@@ -35,8 +35,9 @@ struct view {
     int energy_free; /* wolne jednostki energii (wartość semafora /ss_energy) */
 };
 
-/* Zwraca NULL, gdy komenda poszła do sterownika, a w przeciwnym razie opis błędu.
- * Komendy idą do /ss_ctrl z O_NONBLOCK: pełna kolejka sterownika nie zawiesi panelu. */
+/* Zamienia wiersz tekstu na komunikat i wysyła go do sterownika.
+ * Zwraca NULL, gdy komenda poszła do sterownika, a w przeciwnym razie opis błędu. Komendy idą do
+ * /ss_ctrl z O_NONBLOCK: pełna kolejka sterownika nie zawiesi panelu. */
 static const char *send_command(mqd_t ctrl, const char *line)
 {
     struct msg m;
@@ -50,7 +51,9 @@ static const char *send_command(mqd_t ctrl, const char *line)
     return NULL;
 }
 
-/* Tryb jednej komendy: wysyła wiersz i kończy się, bez ekranu i pamięci dzielonej. */
+/* Używana, gdy panel dostał komendę w argumentach, np. "panel awaria 2". Przy błędzie wypisuje
+ * jego opis i listę komend. Zwraca kod wyjścia programu.
+ * Tryb jednej komendy: wysyła wiersz i kończy się, bez ekranu i pamięci dzielonej. */
 static int run_once(const char *line)
 {
     mqd_t ctrl = ipc_mq_attach(NAME_CTRL, O_WRONLY | O_NONBLOCK);
@@ -63,7 +66,9 @@ static int run_once(const char *line)
     return EXIT_SUCCESS;
 }
 
-/* Sekcja krytyczna tylko na kopię; rysowanie (wolne, terminal) jest po zwolnieniu mutexu. */
+/* Kopiuje do out cały stan stacji i liczbę wolnych jednostek energii. Oba odczyty są pod tym samym
+ * mutexem, więc do siebie pasują.
+ * Sekcja krytyczna tylko na kopię; rysowanie (wolne, terminal) jest po zwolnieniu mutexu. */
 static void take_snapshot(const struct station_state *shared, sem_t *mutex, sem_t *energy,
                           struct view *out)
 {
@@ -76,13 +81,16 @@ static void take_snapshot(const struct station_state *shared, sem_t *mutex, sem_
     }
 }
 
-/* Wypisuje tekst do końca wiersza ekranu i ucina resztę (ncurses zawinąłby ją do następnego
+/* Wypisuje tekst na ekranie od podanego wiersza i kolumny.
+ * Wypisuje tekst do końca wiersza ekranu i ucina resztę (ncurses zawinąłby ją do następnego
  * wiersza). Limit liczy bajty, więc wiersz z polskimi literami utnie się nieco wcześniej. */
 static void print_clipped(int row, int col, const char *text)
 {
     mvaddnstr(row, col, text, COLS - col);
 }
 
+/* Rysuje pierwszy wiersz ekranu: tytuł i pasek energii, w którym # to jednostka wolna, a - zajęta.
+ */
 static void draw_header(const struct view *v)
 {
     char energy[ENERGY_UNITS + 1];
@@ -98,6 +106,8 @@ static void draw_header(const struct view *v)
     attroff(A_BOLD);
 }
 
+/* Rysuje jeden wiersz tabeli portów: numer, stan (w awarii i naprawie wyróżniony kolorem), śluzę,
+ * obsługę, znak # przy trzymanej energii i statek, jeśli jest w porcie. */
 static void draw_port(int row, int number, const struct port_record *p)
 {
     char text[32];
@@ -120,6 +130,7 @@ static void draw_port(int row, int number, const struct port_record *p)
     }
 }
 
+/* Rysuje tabelę portów: nagłówki kolumn i po jednym wierszu na port. */
 static void draw_ports(const struct view *v)
 {
     attron(A_BOLD);
@@ -135,7 +146,12 @@ static void draw_ports(const struct view *v)
     }
 }
 
-/* Kolejka (po lewej) i rekordy statków (po prawej). Zwraca pierwszy wolny wiersz pod nimi. */
+/* Kolejka (po lewej) i rekordy statków (po prawej). Zwraca pierwszy wolny wiersz pod nimi.
+ * Przebieg:
+ * 1. Rysuje nagłówki obu części.
+ * 2. Po lewej wypisuje statki w kolejce z czasem czekania w sekundach.
+ * 3. Po prawej wypisuje zajęte rekordy statków, z numerem portu, jeśli statek go ma.
+ * 4. Liczy wolny wiersz według dłuższej z obu list. */
 static int draw_queue_and_ships(const struct view *v, int row)
 {
     char text[64];
@@ -168,7 +184,9 @@ static int draw_queue_and_ships(const struct view *v, int row)
     return row + 2 + rows;
 }
 
-/* Najnowsze wpisy dziennika, które mieszczą się w wierszach first..last. */
+/* Rysuje dziennik z bufora cyklicznego. Indeks liczy wstecz od next (miejsca następnego wpisu),
+ * więc pokazane wpisy idą od najstarszego do najnowszego.
+ * Najnowsze wpisy dziennika, które mieszczą się w wierszach first..last. */
 static void draw_log(const struct log_ring *log, int first, int last)
 {
     print_clipped(first, 0, "DZIENNIK");
@@ -180,6 +198,9 @@ static void draw_log(const struct log_ring *log, int first, int last)
     }
 }
 
+/* Rysuje cały ekran od nowa: nagłówek, porty, kolejkę i statki, dziennik, podpowiedzi oraz wiersz
+ * komendy ze statusem. Na końcu ustawia kursor za wpisanym tekstem, a refresh pokazuje wszystko
+ * naraz. */
 static void draw(const struct view *v, const char *input, const char *status)
 {
     erase();
@@ -199,7 +220,9 @@ static void draw(const struct view *v, const char *input, const char *status)
     refresh();
 }
 
-/* Wiersz komendy: znaki dopisujemy, Backspace kasuje, Enter wysyła i zapisuje wynik w status. */
+/* Obsługuje jeden klawisz. Gdy w LOOP_TICK_MS nikt nic nie nacisnął, getch zwraca ERR, który nie
+ * pasuje do żadnego warunku, więc nic się nie dzieje.
+ * Wiersz komendy: znaki dopisujemy, Backspace kasuje, Enter wysyła i zapisuje wynik w status. */
 static void handle_key(int key, char *input, mqd_t ctrl, char status[STATUS_LEN])
 {
     size_t len = strlen(input);
@@ -215,6 +238,8 @@ static void handle_key(int key, char *input, mqd_t ctrl, char status[STATUS_LEN]
     }
 }
 
+/* Przełącza terminal w tryb ncurses: klawisze bez czekania na Enter (cbreak) i bez wypisywania
+ * (noecho), obsługa klawiszy specjalnych, limit czekania na klawisz i kolor awarii. */
 static void screen_start(void)
 {
     setlocale(LC_ALL, ""); /* polskie znaki w UTF-8 */
@@ -232,6 +257,12 @@ static void screen_start(void)
     }
 }
 
+/* Prowadzi panel w trybie ekranowym.
+ * Przebieg:
+ * 1. Dołącza się do obiektów IPC stacji i włącza ncurses.
+ * 2. W pętli kopiuje stan stacji, rysuje go i obsługuje klawisz.
+ * 3. Kończy po sygnale zatrzymania albo gdy stacja ustawiła flagę stopping.
+ * 4. Przywraca terminal (endwin) i zamyka to, co otworzyła. */
 static int run_screen(void)
 {
     struct station_state *shared = ipc_shm_attach();
@@ -263,6 +294,8 @@ static int run_screen(void)
     return EXIT_SUCCESS;
 }
 
+/* Wybiera tryb pracy panelu: z argumentami składa je w jedną komendę, wysyła i kończy (run_once),
+ * a bez argumentów pokazuje ekran (run_screen). */
 int main(int argc, char **argv)
 {
     if (argc > 1) {

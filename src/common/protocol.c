@@ -3,6 +3,7 @@
 
 #include <string.h>
 
+/* Zwraca nazwę typu komunikatu do wpisów w dzienniku. */
 const char *msg_type_name(enum msg_type type)
 {
     switch (type) {
@@ -61,6 +62,8 @@ const char *msg_type_name(enum msg_type type)
     return "NIEZNANY";
 }
 
+/* Zwraca nazwę typu statku. Tych samych nazw używają dziennik, panel, komendy i argument programu
+ * ship. */
 const char *ship_type_name(enum ship_type type)
 {
     switch (type) {
@@ -74,6 +77,8 @@ const char *ship_type_name(enum ship_type type)
     return "NIEZNANY";
 }
 
+/* Zamienia nazwę typu statku na wartość enum: porównuje ją po kolei z nazwami wszystkich typów.
+ * Zwraca 1 i wpisuje typ do out albo 0, gdy nazwa jest nieznana. */
 int ship_type_parse(const char *name, enum ship_type *out)
 {
     for (int i = 0; i < SHIP_TYPE_COUNT; i++) {

@@ -11,7 +11,11 @@
 
 #include "die.h"
 
-/* Podpis HMAC-SHA256 danych jako 64 małe cyfry szesnastkowe (out ma HMAC_HEX_LEN + 1 bajtów). */
+/* Podpis HMAC-SHA256 danych jako 64 małe cyfry szesnastkowe (out ma HMAC_HEX_LEN + 1 bajtów).
+ * Przebieg:
+ * 1. Liczy podpis: HMAC daje 32 bajty.
+ * 2. Zapisuje każdy bajt jako dwie cyfry szesnastkowe; snprintf za każdym razem dopisuje też '\0'.
+ */
 static void sign_hex(const struct hmac_key *key, const char *data, size_t len, char *out)
 {
     unsigned char digest[EVP_MAX_MD_SIZE];
@@ -25,6 +29,12 @@ static void sign_hex(const struct hmac_key *key, const char *data, size_t len, c
     }
 }
 
+/* Wczytuje wspólny klucz bramy i operatora.
+ * Przebieg:
+ * 1. Otwiera plik, czyta pierwszy wiersz i zamyka plik.
+ * 2. Liczy długość klucza bez znaku końca wiersza. Pusty plik daje długość 0.
+ * 3. Za krótki albo za długi klucz kończy proces z komunikatem.
+ * 4. Kopiuje klucz i jego długość do struktury key. */
 void hmac_load_key(const char *path, struct hmac_key *key)
 {
     FILE *file = fopen(path, "r");
@@ -47,6 +57,11 @@ void hmac_load_key(const char *path, struct hmac_key *key)
     key->len = len;
 }
 
+/* Składa pakiet "<znacznik> <tekst> <hmac>" w buf. Zwraca 1 po sukcesie.
+ * Przebieg:
+ * 1. Zapisuje znacznik czasu i tekst.
+ * 2. Sprawdza, czy zmieści się jeszcze podpis.
+ * 3. Dopisuje spację i podpis wszystkiego, co jest przed nią. */
 int hmac_packet_build(const struct hmac_key *key, long long stamp_ms, const char *text, char *buf,
                       size_t len)
 {
@@ -60,6 +75,12 @@ int hmac_packet_build(const struct hmac_key *key, long long stamp_ms, const char
     return 1;
 }
 
+/* Rozkłada pakiet i sprawdza jego podpis.
+ * Przebieg:
+ * 1. Znajduje pierwszą i ostatnią spację, czyli granice znacznika, tekstu i podpisu.
+ * 2. Sprawdza długość podpisu i to, czy tekst zmieści się w text.
+ * 3. Liczy podpis od nowa i porównuje z otrzymanym.
+ * 4. Dopiero przy zgodnym podpisie wpisuje znacznik i tekst do wyników. */
 enum packet_status hmac_packet_open(const struct hmac_key *key, const char *packet,
                                     long long *stamp_ms, char *text, size_t len)
 {
@@ -90,6 +111,8 @@ enum packet_status hmac_packet_open(const struct hmac_key *key, const char *pack
     return PACKET_OK;
 }
 
+/* Sprawdza znacznik czasu pakietu: najpierw, czy mieści się w oknie wokół bieżącego czasu, a
+ * potem, czy jest większy od ostatnio przyjętego. */
 enum packet_status hmac_check_time(long long stamp_ms, long long now_ms, long long last_ms)
 {
     /* Okno chroni po restarcie bramy (last_ms wraca do 0), a last_ms w obrębie okna. */

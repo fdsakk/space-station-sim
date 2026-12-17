@@ -14,11 +14,15 @@
  * niepodzielny zapis z funkcji obsługi sygnału. */
 static volatile sig_atomic_t stop_signal = 0;
 
+/* Funkcja obsługi sygnału: zapamiętuje jego numer i nic więcej. Resztę robi pętla główna, gdy
+ * zobaczy flagę. */
 static void on_stop(int sig)
 {
     stop_signal = sig;
 }
 
+/* Ustawia podaną reakcję na SIGINT, SIGTERM i SIGHUP: funkcję obsługi albo SIG_DFL (działanie
+ * domyślne). */
 static void set_stop_action(void (*action)(int))
 {
     struct sigaction sa;
@@ -35,11 +39,20 @@ static void set_stop_action(void (*action)(int))
     }
 }
 
+/* Włącza w procesie łagodne zatrzymanie: sygnał ustawia flagę zamiast od razu kończyć proces.
+ * Wołana raz przy starcie. */
 void signals_setup(void)
 {
     set_stop_action(on_stop);
 }
 
+/* Tworzy proces potomny i przygotowuje w nim sygnały przed exec. Zwraca to samo co fork: rodzicowi
+ * pid dziecka, dziecku 0, a -1 przy błędzie.
+ * Przebieg:
+ * 1. Blokuje sygnały zatrzymania, żeby żaden nie trafił w dziecko, zanim będzie gotowe.
+ * 2. Wywołuje fork i zapamiętuje errno, bo następne wywołania mogą je zmienić.
+ * 3. W dziecku przywraca domyślną reakcję na sygnały i prosi system o SIGTERM po śmierci rodzica.
+ * 4. W obu procesach przywraca poprzednią maskę sygnałów. */
 pid_t signals_fork(void)
 {
     sigset_t stop_set;
@@ -71,6 +84,7 @@ pid_t signals_fork(void)
     return pid;
 }
 
+/* Mówi, czy proces dostał już sygnał zatrzymania. Sprawdzana w warunkach pętli głównych. */
 int signals_stop_requested(void)
 {
     return stop_signal != 0;

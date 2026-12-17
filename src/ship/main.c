@@ -20,6 +20,7 @@ struct ship {
     enum ship_phase phase;
 };
 
+/* Wypisuje sposób użycia z listą typów statków i kończy proces z błędem. */
 static void usage(void)
 {
     fprintf(stderr, "użycie: ship <typ> [--no-ack], typ:");
@@ -30,6 +31,8 @@ static void usage(void)
     exit(EXIT_FAILURE);
 }
 
+/* Odczytuje z argumentów typ statku i opcjonalne --no-ack, zapisuje je w s. Przy złych argumentach
+ * wywołuje usage, która kończy proces. */
 static void parse_args(int argc, char *argv[], struct ship *s)
 {
     int ok = argc == 2 || (argc == 3 && strcmp(argv[2], "--no-ack") == 0);
@@ -39,6 +42,8 @@ static void parse_args(int argc, char *argv[], struct ship *s)
     s->no_ack = argc == 3;
 }
 
+/* Wysyła sterownikowi komunikat o podanym typie, z pid i typem tego statku. Gdy kolejka jest
+ * pełna, czeka na miejsce. */
 static void send_to_station(const struct ship *s, enum msg_type type)
 {
     struct msg m = {0};
@@ -49,6 +54,13 @@ static void send_to_station(const struct ship *s, enum msg_type type)
     ipc_mq_send(s->ctrl, &m);
 }
 
+/* Obsługuje komunikat od sterownika: odpowiada na niego, jeśli trzeba, i przechodzi do kolejnej
+ * fazy.
+ * Przebieg normalnej wizyty:
+ * 1. ASSIGNED: statek potwierdza przydział i leci do portu.
+ * 2. DOCKED: statek jest w porcie i czeka na koniec obsługi.
+ * 3. SERVICE_DONE: statek prosi o oddokowanie.
+ * 4. DEPART_OK: statek odlatuje, co kończy pętlę w main. */
 static void handle(struct ship *s, const struct msg *m)
 {
     switch (m->type) {
@@ -80,6 +92,13 @@ static void handle(struct ship *s, const struct msg *m)
     }
 }
 
+/* Uruchamia proces statku i prowadzi go od zgłoszenia do odlotu.
+ * Przebieg:
+ * 1. Odczytuje argumenty, zapamiętuje pid i ustawia obsługę sygnałów.
+ * 2. Otwiera kolejkę sterownika i tworzy własną, do której sterownik będzie pisał.
+ * 3. Zgłasza się komunikatem SHIP_HELLO.
+ * 4. W pętli odbiera i obsługuje komunikaty aż do odlotu albo sygnału zatrzymania.
+ * 5. Zamyka kolejki i usuwa własną. */
 int main(int argc, char *argv[])
 {
     struct ship s = {0};

@@ -4,12 +4,14 @@
 
 #include "../common/config.h"
 
+/* Zwraca pustą akcję: proces portu nie ma nic do zrobienia. */
 static struct port_action no_action(void)
 {
     struct port_action a = {0};
     return a;
 }
 
+/* Zwraca akcję "wyślij do sterownika zdarzenie o podanym typie, dotyczące podanego statku". */
 static struct port_action event(enum msg_type type, pid_t ship)
 {
     struct port_action a = no_action();
@@ -19,6 +21,8 @@ static struct port_action event(enum msg_type type, pid_t ship)
     return a;
 }
 
+/* Zwraca akcję "polecenie odrzucone", z jego typem i statkiem do wpisu w dzienniku. Rekordu portu
+ * nie zmienia. */
 static struct port_action reject(const struct msg *cmd)
 {
     struct port_action a = no_action();
@@ -28,9 +32,10 @@ static struct port_action reject(const struct msg *cmd)
     return a;
 }
 
-/* Flaga "trzyma energię" i sem_post muszą zmienić się w tej samej sekcji krytycznej
- * (liczba portów z flagą + wolne jednostki = wszystkie jednostki), więc automat tylko zleca
- * oddanie energii. */
+/* Jeśli port trzyma energię, zdejmuje flagę has_energy i dopisuje do akcji zlecenie oddania
+ * jednostki. Gdy energii nie trzyma, nic nie robi.
+ * Flaga "trzyma energię" i sem_post muszą zmienić się w tej samej sekcji krytycznej (liczba portów
+ * z flagą + wolne jednostki = wszystkie jednostki), więc automat tylko zleca oddanie energii. */
 static void drop_energy(struct port_record *p, struct port_action *a)
 {
     if (p->has_energy) {
@@ -39,6 +44,8 @@ static void drop_energy(struct port_record *p, struct port_action *a)
     }
 }
 
+/* Zwraca czas obsługi w ms dla podanego typu statku. Ostatni return dotyczy tylko wartości spoza
+ * enum. */
 static long long service_ms(enum ship_type type)
 {
     switch (type) {
@@ -52,6 +59,7 @@ static long long service_ms(enum ship_type type)
     return SERVICE_FREIGHTER_MS;
 }
 
+/* Rezerwuje port dla statku: zapisuje stan, pid i typ. Woła ją sterownik, nie proces portu. */
 void port_fsm_reserve(struct port_record *p, pid_t ship, enum ship_type type)
 {
     p->state = PORT_RESERVED;
@@ -59,6 +67,8 @@ void port_fsm_reserve(struct port_record *p, pid_t ship, enum ship_type type)
     p->ship_type = type;
 }
 
+/* Wykonuje CMD_DOCK: ZAREZERWOWANY -> DOKOWANIE i ustawia koniec dokowania. Odrzuca polecenie, gdy
+ * port nie jest zarezerwowany albo polecenie dotyczy innego statku. */
 static struct port_action dock(struct port_record *p, const struct msg *cmd, long long now_ms)
 {
     if (p->state != PORT_RESERVED || cmd->ship != p->ship) {
@@ -69,6 +79,8 @@ static struct port_action dock(struct port_record *p, const struct msg *cmd, lon
     return no_action();
 }
 
+/* Wykonuje CMD_CANCEL: ZAREZERWOWANY -> WOLNY, gdy statek nie potwierdził przydziału albo zginął
+ * przed dokowaniem. */
 static struct port_action cancel(struct port_record *p, const struct msg *cmd)
 {
     /* Jak w dock: anulowanie dla innego statku (spóźnione) nie zabiera cudzej rezerwacji. */
@@ -80,7 +92,8 @@ static struct port_action cancel(struct port_record *p, const struct msg *cmd)
     return no_action();
 }
 
-/* Oddokowanie na prośbę statku albo po jego utracie, także w trakcie dokowania lub obsługi:
+/* Wykonuje CMD_UNDOCK: DOKOWANIE albo ZADOKOWANY -> ODDOKOWANIE.
+ * Oddokowanie na prośbę statku albo po jego utracie, także w trakcie dokowania lub obsługi:
  * najpierw stan bezpieczny (obsługa przerwana, energia oddana, śluza zamknięta). */
 static struct port_action undock(struct port_record *p, const struct msg *cmd, long long now_ms)
 {
@@ -96,6 +109,9 @@ static struct port_action undock(struct port_record *p, const struct msg *cmd, l
     return a;
 }
 
+/* Wykonuje CMD_FAULT: z każdego stanu poza AWARIA przechodzi do AWARIA. Zwraca zdarzenie EV_FAULT
+ * z pid statku, który był w porcie (0, gdy port był pusty). Zdarzenie tworzy przed wyzerowaniem
+ * p->ship, bo potem pid byłby stracony. */
 static struct port_action fault(struct port_record *p, const struct msg *cmd)
 {
     if (p->state == PORT_BROKEN) {
@@ -111,6 +127,8 @@ static struct port_action fault(struct port_record *p, const struct msg *cmd)
     return a;
 }
 
+/* Wykonuje CMD_REPAIR: AWARIA -> NAPRAWA. Czas naprawy zacznie się liczyć dopiero po otrzymaniu
+ * energii. */
 static struct port_action repair(struct port_record *p, const struct msg *cmd)
 {
     if (p->state != PORT_BROKEN) {
@@ -120,6 +138,7 @@ static struct port_action repair(struct port_record *p, const struct msg *cmd)
     return no_action();
 }
 
+/* Rozdziela polecenia sterownika do funkcji powyżej i zwraca ich akcję. */
 struct port_action port_fsm_command(struct port_record *p, const struct msg *cmd, long long now_ms)
 {
     switch (cmd->type) {
@@ -139,7 +158,14 @@ struct port_action port_fsm_command(struct port_record *p, const struct msg *cmd
     }
 }
 
-/* Podrzędne automaty stanu ZADOKOWANY: śluza i obsługa. */
+/* Prowadzi podrzędne automaty stanu ZADOKOWANY: śluzę i obsługę. W jednym wywołaniu wykonuje
+ * najwyżej jedno przejście.
+ * Przebieg kolejnych etapów:
+ * 1. Śluza zamknięta, obsługa nierozpoczęta: zaczyna wyrównywanie ciśnienia.
+ * 2. Minął czas wyrównywania: śluza się otwiera, a obsługa czeka na energię. Pobranie energii i
+ *    start obsługi są w port_fsm_energy_taken.
+ * 3. Minął czas obsługi: oddaje energię i zaczyna zamykać śluzę.
+ * 4. Minął czas zamykania: śluza jest zamknięta, a sterownik dostaje EV_SERVICE_DONE. */
 static struct port_action docked_tick(struct port_record *p, long long now_ms)
 {
     if (p->lock == LOCK_CLOSED && p->service == SERVICE_NONE) {
@@ -164,6 +190,8 @@ static struct port_action docked_tick(struct port_record *p, long long now_ms)
     return no_action();
 }
 
+/* Kończy naprawę: gdy port ma energię i minął czas naprawy, oddaje energię i przechodzi NAPRAWA ->
+ * WOLNY. Wcześniej nic nie robi. */
 static struct port_action repairing_tick(struct port_record *p, long long now_ms)
 {
     if (!p->has_energy || now_ms < p->timer_end_ms) {
@@ -175,6 +203,13 @@ static struct port_action repairing_tick(struct port_record *p, long long now_ms
     return a;
 }
 
+/* Sprawdza, czy minął czas bieżącego etapu, i jeśli tak, wykonuje przejście.
+ * Przebieg zależnie od stanu:
+ * 1. WOLNY, ZAREZERWOWANY, AWARIA: nic, te stany zmienia tylko polecenie albo rezerwacja.
+ * 2. DOKOWANIE: po czasie przechodzi do ZADOKOWANY i zgłasza EV_DOCKED.
+ * 3. ZADOKOWANY: oddaje sterowanie automatom śluzy i obsługi (docked_tick).
+ * 4. ODDOKOWANIE: po czasie zwalnia port i zgłasza EV_UNDOCKED.
+ * 5. NAPRAWA: po czasie zwalnia port (repairing_tick). */
 struct port_action port_fsm_tick(struct port_record *p, long long now_ms)
 {
     switch (p->state) {
@@ -205,12 +240,16 @@ struct port_action port_fsm_tick(struct port_record *p, long long now_ms)
     return no_action();
 }
 
+/* Mówi, czy port ma teraz próbować pobrać energię: zadokowany statek czeka na obsługę albo naprawa
+ * jeszcze nie dostała energii. */
 int port_fsm_needs_energy(const struct port_record *p)
 {
     return (p->state == PORT_DOCKED && p->service == SERVICE_WAITING_ENERGY) ||
            (p->state == PORT_REPAIRING && !p->has_energy);
 }
 
+/* Zapisuje, że port trzyma energię, i zaczyna odliczać czas pracy, która na nią czekała: naprawy
+ * albo obsługi (jej czas zależy od typu statku). */
 void port_fsm_energy_taken(struct port_record *p, long long now_ms)
 {
     p->has_energy = 1;
@@ -222,6 +261,7 @@ void port_fsm_energy_taken(struct port_record *p, long long now_ms)
     }
 }
 
+/* Zwraca nazwę stanu portu do dziennika i panelu. */
 const char *port_state_name(enum port_state state)
 {
     switch (state) {
@@ -243,6 +283,7 @@ const char *port_state_name(enum port_state state)
     return "NIEZNANY";
 }
 
+/* Zwraca nazwę stanu śluzy do dziennika i panelu. */
 const char *lock_state_name(enum lock_state state)
 {
     switch (state) {
@@ -258,6 +299,7 @@ const char *lock_state_name(enum lock_state state)
     return "NIEZNANY";
 }
 
+/* Zwraca nazwę stanu obsługi do dziennika i panelu. */
 const char *service_state_name(enum service_state state)
 {
     switch (state) {

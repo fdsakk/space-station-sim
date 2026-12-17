@@ -28,6 +28,11 @@ struct gateway {
         last_stamp_ms; /* znacznik ostatniego przyjętego pakietu (ochrona przed powtórzeniem) */
 };
 
+/* Tworzy gniazdo UDP bramy i zwraca jego deskryptor. Każdy błąd kończy proces.
+ * Przebieg:
+ * 1. Zamienia tekstowy adres IPv4 na postać binarną i ustawia port GATEWAY_PORT.
+ * 2. Tworzy gniazdo i wiąże je z tym adresem (bind), żeby odbierać pakiety.
+ * 3. Ustawia limit czasu odbioru. */
 static int open_socket(const char *address)
 {
     struct sockaddr_in addr = {0};
@@ -52,7 +57,8 @@ static int open_socket(const char *address)
     return sock;
 }
 
-/* Odpowiedź to zwykły tekst dla operatora; podpisujemy tylko komendy, bo tylko one coś zmieniają.
+/* Odsyła nadawcy pakietu tekst z wynikiem komendy.
+ * Odpowiedź to zwykły tekst dla operatora; podpisujemy tylko komendy, bo tylko one coś zmieniają.
  */
 static void send_reply(const struct gateway *g, const struct sockaddr_in *to, const char *result)
 {
@@ -63,8 +69,12 @@ static void send_reply(const struct gateway *g, const struct sockaddr_in *to, co
     }
 }
 
-/* Komenda z pakietu, który przeszedł wszystkie sprawdzenia -> OP_* do sterownika.
- * Zwraca wynik dla operatora. */
+/* Komenda z pakietu, który przeszedł wszystkie sprawdzenia -> OP_* do sterownika. Zwraca wynik dla
+ * operatora.
+ * Przebieg:
+ * 1. Zamienia tekst na komunikat tym samym parserem, którego używa panel.
+ * 2. Wpisuje pid bramy jako nadawcę i wysyła komunikat do /ss_ctrl bez czekania.
+ * 3. Wynik zapisuje w dzienniku razem z adresem nadawcy (source). */
 static const char *execute(const struct gateway *g, const char *source, const char *text)
 {
     struct msg m;
@@ -82,8 +92,15 @@ static const char *execute(const struct gateway *g, const char *source, const ch
     return "ok";
 }
 
-/* Kolejność sprawdzeń: długość, format i podpis, znacznik czasu, komenda.
- * Treść pakietu trafia do dziennika dopiero po sprawdzeniu podpisu. */
+/* Obsługuje jeden odebrany pakiet.
+ * Przebieg:
+ * 1. Zamienia adres nadawcy na tekst do dziennika i odrzuca za długi pakiet.
+ * 2. Sprawdza format i podpis (hmac_packet_open), a potem znacznik czasu (hmac_check_time).
+ * 3. Poprawny pakiet: zapamiętuje jego znacznik, wykonuje komendę i odsyła wynik.
+ * 4. Błędny pakiet: zapisuje przyczynę w dzienniku; odpowiada tylko wtedy, gdy podpis był
+ *    poprawny.
+ * Kolejność sprawdzeń: długość, format i podpis, znacznik czasu, komenda. Treść pakietu trafia do
+ * dziennika dopiero po sprawdzeniu podpisu. */
 static void handle_packet(struct gateway *g, char *packet, ssize_t len,
                           const struct sockaddr_in *from)
 {
@@ -127,6 +144,13 @@ static void handle_packet(struct gateway *g, char *packet, ssize_t len,
     }
 }
 
+/* Uruchamia bramę i prowadzi jej pętlę główną.
+ * Przebieg:
+ * 1. Sprawdza argument (adres), ustawia obsługę sygnałów i wczytuje klucz HMAC.
+ * 2. Dołącza się do obiektów IPC stacji i otwiera gniazdo UDP.
+ * 3. W pętli odbiera pakiety (recvfrom czeka najwyżej LOOP_TICK_MS) i przekazuje je do
+ *    handle_packet.
+ * 4. Po sygnale zatrzymania zamyka gniazdo i to, co otworzyła z IPC. */
 int main(int argc, char *argv[])
 {
     if (argc != 2) {

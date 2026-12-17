@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* Wypisuje what razem z opisem błędu z errno i kończy proces z kodem błędu. Nigdy nie wraca. */
 _Noreturn void die(const char *what)
 {
     perror(what);

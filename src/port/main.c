@@ -13,7 +13,9 @@
 #include "../common/timeutil.h"
 #include "port_fsm.h"
 
-/* Argument to numer portu dla ludzi (1..PORT_COUNT); zwraca indeks w tablicy ports[]. */
+/* Sprawdza argument programu: numer portu dla ludzi (1..PORT_COUNT). Zwraca indeks w tablicy
+ * ports[], czyli numer pomniejszony o 1. Gdy argumentu brakuje, nie jest liczbą albo jest poza
+ * zakresem, wypisuje sposób użycia i kończy proces. */
 static int parse_port(const char *text)
 {
     char *end;
@@ -26,7 +28,9 @@ static int parse_port(const char *text)
     return (int)number - 1;
 }
 
-/* sem_trywait nie blokuje, więc wolno go wołać z mutexem. */
+/* Próbuje pobrać jednostkę energii z semafora /ss_energy. Zwraca 1, gdy się udało, a 0, gdy
+ * wszystkie są zajęte; port spróbuje wtedy w następnym cyklu.
+ * sem_trywait nie blokuje, więc wolno go wołać z mutexem. */
 static int take_energy(sem_t *energy)
 {
     if (sem_trywait(energy) == 0) {
@@ -38,6 +42,7 @@ static int take_energy(sem_t *energy)
     return 0;
 }
 
+/* Oddaje jednostkę energii (sem_post), jeśli automat zlecił to w akcji a. */
 static void release_energy(sem_t *energy, struct port_action a)
 {
     if (a.release_energy && sem_post(energy) == -1) {
@@ -45,7 +50,13 @@ static void release_energy(sem_t *energy, struct port_action a)
     }
 }
 
-/* Jeden cykl automatu; wołany pod mutexem. Zwraca liczbę akcji zapisanych w out. */
+/* Wykonuje jeden cykl automatu portu; wołana pod mutexem. Zwraca liczbę akcji zapisanych w out.
+ * Przebieg:
+ * 1. Jeśli przyszło polecenie (cmd != NULL), podaje je automatowi i w razie potrzeby oddaje
+ *    energię.
+ * 2. Podaje automatowi bieżący czas: to kończy etapy, których czas minął.
+ * 3. Jeśli port czeka na energię, próbuje ją pobrać i po sukcesie uruchamia obsługę albo naprawę.
+ */
 static int step(struct port_record *p, sem_t *energy, const struct msg *cmd,
                 struct port_action out[2])
 {
@@ -63,6 +74,8 @@ static int step(struct port_record *p, sem_t *energy, const struct msg *cmd,
     return n;
 }
 
+/* Porównuje rekord portu sprzed kroku i po kroku. Zapisuje w dzienniku każdą zmianę stanu portu,
+ * śluzy i obsługi. */
 static void log_changes(const struct port_record *old, const struct port_record *now)
 {
     if (old->state != now->state) {
@@ -77,6 +90,8 @@ static void log_changes(const struct port_record *old, const struct port_record 
     }
 }
 
+/* Wykonuje akcję zwróconą przez automat, już po zwolnieniu mutexu: odrzucone polecenie zapisuje w
+ * dzienniku, a zdarzenie (jeśli jest) wysyła do sterownika. */
 static void report(mqd_t ctrl, int port, struct port_action a)
 {
     if (a.rejected) {
@@ -93,6 +108,15 @@ static void report(mqd_t ctrl, int port, struct port_action a)
     ipc_mq_send(ctrl, &m);
 }
 
+/* Uruchamia proces portu i prowadzi jego pętlę główną.
+ * Przebieg:
+ * 1. Odczytuje numer portu, ustawia obsługę sygnałów, dołącza się do pamięci dzielonej, semaforów
+ *    i kolejek utworzonych wcześniej przez stację.
+ * 2. W pętli czeka na polecenie najwyżej LOOP_TICK_MS.
+ * 3. Pod mutexem wykonuje krok automatu i zapamiętuje rekord sprzed kroku i po nim.
+ * 4. Po zwolnieniu mutexu zapisuje zmiany w dzienniku i wysyła zdarzenia do sterownika.
+ * 5. Po sygnale zatrzymania zamyka wszystko, co otworzyła. Obiektów IPC nie usuwa, robi to stacja.
+ */
 int main(int argc, char *argv[])
 {
     int port = parse_port(argc == 2 ? argv[1] : NULL);

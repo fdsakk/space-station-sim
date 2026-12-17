@@ -23,6 +23,8 @@ struct child {
 
 static struct child children[CHILD_COUNT];
 
+/* Szuka w tablicy children wpisu o podanym pid. Wywołana z pid 0 znajduje wolne miejsce. Zwraca
+ * NULL, gdy takiego wpisu nie ma. */
 static struct child *find_child(pid_t pid)
 {
     for (int i = 0; i < CHILD_COUNT; i++) {
@@ -33,7 +35,15 @@ static struct child *find_child(pid_t pid)
     return NULL;
 }
 
-/* fork + exec programu z jednym argumentem (arg może być NULL). Zwraca miejsce dziecka. */
+/* Tworzy proces potomny stacji i zamienia go w podany program z jednym argumentem (arg może być
+ * NULL). Zwraca wpis dziecka w tablicy children.
+ * Przebieg:
+ * 1. Szuka wolnego miejsca w tablicy; jego brak to błąd, który kończy stację.
+ * 2. Składa ścieżkę programu, np. ./build/port.
+ * 3. Wywołuje signals_fork: od tej chwili działają dwa procesy, rodzic i dziecko.
+ * 4. Dziecko przez execl zastępuje swój kod programem. Dalsze linie wykona tylko wtedy, gdy execl
+ *    się nie uda: wypisze błąd i się zakończy.
+ * 5. Rodzic zapisuje pid i nazwę dziecka w tablicy oraz wpis w dzienniku. */
 static struct child *spawn(const char *program, const char *arg)
 {
     struct child *slot = find_child(0);
@@ -60,11 +70,19 @@ static struct child *spawn(const char *program, const char *arg)
     return slot;
 }
 
+/* Uruchamia proces, który nie jest portem (generator albo bramę). Wartość port = -1 odróżnia go w
+ * tablicy children od procesów portów. */
 void supervisor_spawn(const char *program, const char *arg)
 {
     spawn(program, arg)->port = -1;
 }
 
+/* Uruchamia proces portu o podanym indeksie (od 0). Wołana przy starcie stacji i przy naprawie
+ * portu, którego proces zginął.
+ * Przebieg:
+ * 1. Zamienia indeks na numer od 1 zapisany jako tekst, bo argument programu jest napisem.
+ * 2. Uruchamia program port z tym numerem.
+ * 3. Zapisuje indeks portu we wpisie dziecka, żeby supervisor_port_running umiał je znaleźć. */
 void supervisor_spawn_port(int port)
 {
     char arg[NAME_LEN];
@@ -72,6 +90,8 @@ void supervisor_spawn_port(int port)
     spawn("port", arg)->port = port;
 }
 
+/* Sprawdza, czy w tablicy children jest działający proces portu o podanym indeksie. Zwraca 1, gdy
+ * jest, a 0, gdy proces się zakończył i został już zebrany. */
 int supervisor_port_running(int port)
 {
     for (int i = 0; i < CHILD_COUNT; i++) {
@@ -82,6 +102,9 @@ int supervisor_port_running(int port)
     return 0;
 }
 
+/* Zapisuje w dzienniku, jak zakończył się proces: zabity sygnałem (z numerem sygnału) czy
+ * zakończony samodzielnie (z kodem wyjścia). Oba przypadki rozróżnia na podstawie status z
+ * waitpid. */
 static void log_exit(const struct child *c, int status)
 {
     if (WIFSIGNALED(status)) {
@@ -91,6 +114,13 @@ static void log_exit(const struct child *c, int status)
     }
 }
 
+/* Zbiera procesy potomne, które już się zakończyły, żeby nie zostały procesami zombie. Wołana w
+ * każdym cyklu pętli głównej.
+ * Przebieg:
+ * 1. Pyta system o dowolne zakończone dziecko i powtarza to, aż nie ma kolejnych.
+ * 2. Dla każdego zapisuje w dzienniku sposób zakończenia i zwalnia wpis w tablicy. Po tym
+ *    zwolnieniu sterownik widzi, że proces portu nie działa.
+ * 3. ECHILD oznacza brak dzieci i nie jest błędem; każdy inny błąd kończy stację. */
 void supervisor_reap(void)
 {
     int status;
@@ -108,6 +138,12 @@ void supervisor_reap(void)
     }
 }
 
+/* Zatrzymuje wszystkie procesy potomne przy zamykaniu stacji.
+ * Przebieg:
+ * 1. Wysyła SIGTERM do każdego działającego dziecka. ESRCH (procesu już nie ma) nie jest błędem.
+ * 2. Dopiero potem czeka po kolei na zakończenie każdego, więc dzieci zamykają się równocześnie.
+ *    EINTR oznacza, że czekanie przerwał sygnał, i trzeba je ponowić.
+ * 3. Zapisuje sposób zakończenia w dzienniku i zwalnia wpis. */
 void supervisor_stop_all(void)
 {
     for (int i = 0; i < CHILD_COUNT; i++) {

@@ -33,7 +33,8 @@ static struct ship ships[SHIP_MAX];
 static struct ship_queue queue;
 static int port_down[PORT_COUNT]; /* 1 = proces portu nie żyje, a jego rekord jest w AWARIA */
 
-/* find_ship(0) zwraca wolne miejsce. */
+/* Szuka rekordu statku o podanym pid w lokalnej tablicy ships. Wywołana z pid 0 zwraca wolne
+ * miejsce. Zwraca NULL, gdy nic nie pasuje. */
 static struct ship *find_ship(pid_t pid)
 {
     for (int i = 0; i < SHIP_MAX; i++) {
@@ -44,6 +45,8 @@ static struct ship *find_ship(pid_t pid)
     return NULL;
 }
 
+/* Zmienia stan statku i zapisuje przejście (stary -> nowy stan) w dzienniku. Wszystkie zmiany
+ * stanu istniejącego statku idą przez tę funkcję, więc każda zostawia ślad. */
 static void set_state(struct ship *s, enum ship_state state)
 {
     log_event("statek %d: %s -> %s", (int)s->rec.pid, ship_state_name(s->rec.state),
@@ -51,6 +54,8 @@ static void set_state(struct ship *s, enum ship_state state)
     s->rec.state = state;
 }
 
+/* Składa komunikat od sterownika: wypełnia go zerami, potem wpisuje typ, nadawcę (własny pid),
+ * statek i port. */
 static struct msg make_msg(enum msg_type type, pid_t ship, int port)
 {
     struct msg m = {0};
@@ -61,8 +66,9 @@ static struct msg make_msg(enum msg_type type, pid_t ship, int port)
     return m;
 }
 
-/* Kolejki portów i generatora mają O_NONBLOCK. Pełna kolejka oznacza, że odbiorca jest
- * zawieszony albo zalewany komendami: polecenie przepada z wpisem w dzienniku. */
+/* Wysyła polecenie CMD_* do kolejki portu, bez czekania.
+ * Kolejki portów i generatora mają O_NONBLOCK. Pełna kolejka oznacza, że odbiorca jest zawieszony
+ * albo zalewany komendami: polecenie przepada z wpisem w dzienniku. */
 static void send_to_port(int port, enum msg_type type, pid_t ship)
 {
     struct msg m = make_msg(type, ship, port);
@@ -72,7 +78,13 @@ static void send_to_port(int port, enum msg_type type, pid_t ship)
     }
 }
 
-/* Zwalnia rekord i to, co statek zajmował: miejsce w kolejce, rezerwację albo port. */
+/* Usuwa statek z systemu i oddaje to, co zajmował.
+ * Przebieg:
+ * 1. Zależnie od stanu: czekający znika z kolejki, przydzielonemu anuluje się rezerwację portu, a
+ *    dokujący i zadokowany powodują polecenie oddokowania.
+ * 2. Ustawia stan końcowy (final_state: odleciał albo utracony).
+ * 3. Zamyka kolejkę statku po stronie sterownika i zeruje pid, co zwalnia miejsce w tablicy.
+ */
 static void release_ship(struct ship *s, enum ship_state final_state)
 {
     switch (s->rec.state) {
@@ -96,8 +108,13 @@ static void release_ship(struct ship *s, enum ship_state final_state)
     s->rec.pid = 0;
 }
 
-/* Statek, który nie odbiera albo nie odpowiada, usuwamy z systemu i kończymy jego proces
- * sygnałem: komunikatu i tak by nie przeczytał, a zajmowałby miejsce w limicie statków. */
+/* Usuwa z systemu statek, z którym nie ma kontaktu.
+ * Przebieg:
+ * 1. Zapamiętuje pid, bo release_ship go wyzeruje.
+ * 2. Zwalnia rekord ze stanem "utracony".
+ * 3. Wysyła do procesu statku SIGTERM; brak procesu (ESRCH) nie jest błędem.
+ * Statek, który nie odbiera albo nie odpowiada, usuwamy z systemu i kończymy jego proces sygnałem:
+ * komunikatu i tak by nie przeczytał, a zajmowałby miejsce w limicie statków. */
 static void expel_ship(struct ship *s)
 {
     pid_t pid = s->rec.pid;
@@ -107,7 +124,9 @@ static void expel_ship(struct ship *s)
     }
 }
 
-/* Zapis do statku nie blokuje (sterownik nie może zawisnąć na wolnym statku). Zwraca 0, gdy statek
+/* Wysyła do statku komunikat o podanym typie, z numerem jego portu. Gdy kolejka statku jest pełna,
+ * usuwa statek przez expel_ship. Zwraca 1 po udanym wysłaniu.
+ * Zapis do statku nie blokuje (sterownik nie może zawisnąć na wolnym statku). Zwraca 0, gdy statek
  * nie odbiera - wtedy jest już usunięty z systemu i wywołujący nie może używać s. */
 static int send_to_ship(struct ship *s, enum msg_type type)
 {
@@ -120,6 +139,12 @@ static int send_to_ship(struct ship *s, enum msg_type type)
     return 0;
 }
 
+/* Obsługuje SHIP_HELLO: nowy statek zgłasza się do stacji.
+ * Przebieg:
+ * 1. Otwiera kolejkę, którą statek sam utworzył; jej nazwa wynika z jego pid.
+ * 2. Szuka wolnego rekordu. Gdy go nie ma, od razu odsyła statek komunikatem DEPART_OK.
+ * 3. Wypełnia rekord: typ, stan "oczekuje", brak portu, chwila zgłoszenia.
+ * 4. Dopisuje statek na koniec kolejki zgłoszeń. Port przydzieli mu później assign_ports. */
 static void on_hello(const struct msg *m)
 {
     char name[NAME_LEN];
@@ -152,6 +177,9 @@ static void on_hello(const struct msg *m)
               ship_type_name(s->rec.type), queue.count);
 }
 
+/* Obsługuje SHIP_ACK_ASSIGN: statek potwierdził przydział portu. Zmienia jego stan na "dokuje" i
+ * wysyła portowi CMD_DOCK. Potwierdzenie od statku nieznanego albo w innym stanie (np. po upływie
+ * limitu czasu) pomija z wpisem w dzienniku. */
 static void on_ack(const struct msg *m)
 {
     struct ship *s = find_ship(m->sender);
@@ -163,6 +191,9 @@ static void on_ack(const struct msg *m)
     send_to_port(s->rec.port, CMD_DOCK, s->rec.pid);
 }
 
+/* Obsługuje SHIP_UNDOCK_REQ: statek po obsłudze prosi o oddokowanie. Zmienia jego stan na
+ * "oddokowuje" i wysyła portowi CMD_UNDOCK. Prośbę statku, który nie jest zadokowany, pomija z
+ * wpisem w dzienniku. */
 static void on_undock_request(const struct msg *m)
 {
     struct ship *s = find_ship(m->sender);
@@ -185,6 +216,8 @@ static struct ship *ship_of_event(const struct msg *m)
     return s;
 }
 
+/* Obsługuje EV_DOCKED: port skończył dokowanie. Zmienia stan statku na "zadokowany" i zawiadamia
+ * go komunikatem DOCKED. */
 static void on_docked(const struct msg *m)
 {
     struct ship *s = ship_of_event(m);
@@ -194,6 +227,8 @@ static void on_docked(const struct msg *m)
     }
 }
 
+/* Obsługuje EV_SERVICE_DONE: port skończył obsługę i zamknął śluzę. Przekazuje to statkowi, który
+ * w odpowiedzi poprosi o oddokowanie. Stan rekordu się nie zmienia. */
 static void on_service_done(const struct msg *m)
 {
     struct ship *s = ship_of_event(m);
@@ -202,6 +237,8 @@ static void on_service_done(const struct msg *m)
     }
 }
 
+/* Kończy wizytę statku: wysyła zgodę na odlot i zwalnia rekord ze stanem "odleciał". Gdy wysłanie
+ * się nie uda, send_to_ship już usunął statek, więc rekordu nie zwalniamy drugi raz. */
 static void depart(struct ship *s)
 {
     if (send_to_ship(s, DEPART_OK)) {
@@ -209,6 +246,7 @@ static void depart(struct ship *s)
     }
 }
 
+/* Obsługuje EV_UNDOCKED: port zakończył oddokowanie i jest wolny, więc statek odlatuje. */
 static void on_undocked(const struct msg *m)
 {
     struct ship *s = ship_of_event(m);
@@ -217,6 +255,11 @@ static void on_undocked(const struct msg *m)
     }
 }
 
+/* Sprząta po statku, którego proces już nie istnieje.
+ * Przebieg:
+ * 1. Jeśli statek ma rekord, zwalnia go ze stanem "utracony" (razem z portem albo miejscem w
+ *    kolejce).
+ * 2. Usuwa kolejkę komunikatów statku z systemu; jej brak (ENOENT) nie jest błędem. */
 static void forget_lost_ship(pid_t pid)
 {
     struct ship *s = find_ship(pid);
@@ -231,14 +274,21 @@ static void forget_lost_ship(pid_t pid)
     }
 }
 
+/* Obsługuje EV_SHIP_LOST od generatora: proces statku zginął od sygnału albo zakończył się błędem
+ * (wtedy numer sygnału wynosi 0). Zapisuje to w dzienniku i sprząta po statku. */
 static void on_ship_lost(const struct msg *m)
 {
     log_event("statek %d utracony (sygnał %d)", (int)m->ship, m->arg);
     forget_lost_ship(m->ship);
 }
 
-/* Statek z zepsutego portu wraca na początek kolejki w swojej grupie priorytetu.
- * Zachowuje czas zgłoszenia, żeby ochrona przed zagłodzeniem liczyła całe czekanie. */
+/* Zwraca statek do kolejki po awarii portu.
+ * Przebieg:
+ * 1. Ustawia stan "oczekuje" i usuwa z rekordu numer portu.
+ * 2. Wstawia statek na początek kolejki z pierwotnym czasem zgłoszenia.
+ * 3. Zawiadamia statek komunikatem PORT_FAULT, żeby czekał na nowy przydział.
+ * Statek z zepsutego portu wraca na początek kolejki w swojej grupie priorytetu. Zachowuje czas
+ * zgłoszenia, żeby ochrona przed zagłodzeniem liczyła całe czekanie. */
 static void requeue(struct ship *s)
 {
     log_event("statek %d wraca do kolejki (awaria portu %d)", (int)s->rec.pid, s->rec.port + 1);
@@ -249,8 +299,10 @@ static void requeue(struct ship *s)
     send_to_ship(s, PORT_FAULT);
 }
 
-/* Awaria opróżnia port. Statek w trakcie odlotu odlatuje od razu, bo port już go nie trzyma,
- * a każdy inny wraca na początek kolejki i dostanie inny port. */
+/* Obsługuje EV_FAULT: port przeszedł w stan awarii. Gdy port był pusty (ship = 0) albo statku już
+ * nie ma, nie robi nic więcej.
+ * Awaria opróżnia port. Statek w trakcie odlotu odlatuje od razu, bo port już go nie trzyma, a
+ * każdy inny wraca na początek kolejki i dostanie inny port. */
 static void on_fault(const struct msg *m)
 {
     if (m->ship == 0) {
@@ -267,6 +319,8 @@ static void on_fault(const struct msg *m)
     }
 }
 
+/* Wysyła generatorowi polecenie uruchomienia statku (CMD_SPAWN z typem) albo fali (CMD_WAVE), bez
+ * czekania. Przy pełnej kolejce polecenie przepada z wpisem w dzienniku. */
 static void send_to_generator(enum msg_type type, int ship_type)
 {
     struct msg m = make_msg(type, 0, -1);
@@ -276,6 +330,8 @@ static void send_to_generator(enum msg_type type, int ship_type)
     }
 }
 
+/* Obsługuje komendę operatora "awaria": wysyła portowi CMD_FAULT. Gdy proces portu nie działa,
+ * tylko zapisuje to w dzienniku. */
 static void on_operator_fault(const struct msg *m)
 {
     log_event("operator: awaria portu %d", m->port + 1);
@@ -287,6 +343,8 @@ static void on_operator_fault(const struct msg *m)
     send_to_port(m->port, CMD_FAULT, 0);
 }
 
+/* Obsługuje komendę operatora "napraw". Gdy proces portu nie działa, najpierw uruchamia go
+ * ponownie, a potem w każdym przypadku wysyła portowi CMD_REPAIR. */
 static void on_operator_repair(const struct msg *m)
 {
     log_event("operator: naprawa portu %d", m->port + 1);
@@ -299,6 +357,8 @@ static void on_operator_repair(const struct msg *m)
     send_to_port(m->port, CMD_REPAIR, 0);
 }
 
+/* Zapamiętuje w zmiennych modułu wskaźniki i kolejki utworzone przez main, żeby pozostałe funkcje
+ * nie musiały dostawać ich w argumentach. Wołana raz, przed pętlą główną. */
 void control_init(struct station_state *state, sem_t *mutex, sem_t *energy,
                   const mqd_t ports[PORT_COUNT], mqd_t gen)
 {
@@ -309,6 +369,10 @@ void control_init(struct station_state *state, sem_t *mutex, sem_t *energy,
     ctl_gen = gen;
 }
 
+/* Rozdziela komunikaty z /ss_ctrl: na podstawie typu wywołuje właściwą funkcję obsługi. Typy
+ * SHIP_* pochodzą od statków, EV_* od portów i generatora, a OP_* od operatora (panel albo brama).
+ * Nieznany typ trafia tylko do dziennika. Zwraca 0 po komendzie shutdown, w pozostałych
+ * przypadkach 1. */
 int control_handle(const struct msg *m)
 {
     switch (m->type) {
@@ -360,6 +424,8 @@ int control_handle(const struct msg *m)
     return 1;
 }
 
+/* Szuka statków, które dostały port, ale nie potwierdziły tego w ACK_TIMEOUT_MS, i usuwa je z
+ * systemu. Usunięcie anuluje też rezerwację, więc port może dostać kolejny statek. */
 static void check_ack_timeouts(long long now_ms)
 {
     for (int i = 0; i < SHIP_MAX; i++) {
@@ -373,9 +439,11 @@ static void check_ack_timeouts(long long now_ms)
     }
 }
 
-/* Generator zgłasza tylko swoje statki zabite sygnałem albo zakończone błędem. Statek po SIGTERM
- * kończy się kodem 0, a uruchomionego ręcznie generator nie zna, więc sterownik sprawdza sam:
- * kill z sygnałem 0 niczego nie wysyła, tylko mówi, czy proces istnieje. */
+/* Sprawdza, czy procesy wszystkich znanych statków nadal istnieją, i sprząta po tych, które
+ * zniknęły.
+ * Generator zgłasza tylko swoje statki zabite sygnałem albo zakończone błędem. Statek po SIGTERM
+ * kończy się kodem 0, a uruchomionego ręcznie generator nie zna, więc sterownik sprawdza sam: kill
+ * z sygnałem 0 niczego nie wysyła, tylko mówi, czy proces istnieje. */
 static void check_ships_alive(void)
 {
     for (int i = 0; i < SHIP_MAX; i++) {
@@ -387,8 +455,15 @@ static void check_ships_alive(void)
     }
 }
 
-/* Proces portu zginął: rekord martwego portu pisze sterownik. Wykonuje na nim
- * to samo przejście automatu, co port po CMD_FAULT, i oddaje energię, którą port trzymał. */
+/* Obsługuje śmierć procesu portu.
+ * Przebieg:
+ * 1. Pod mutexem wykonuje na rekordzie portu przejście do awarii i w razie potrzeby oddaje
+ *    energię.
+ * 2. Oznacza port jako niedziałający, żeby nie obsłużyć tej samej śmierci drugi raz.
+ * 3. Jeśli automat zlecił zdarzenie EV_FAULT, obsługuje je od razu, bez wysyłania do własnej
+ *    kolejki: statek z tego portu wraca do kolejki zgłoszeń albo odlatuje.
+ * Proces portu zginął: rekord martwego portu pisze sterownik. Wykonuje na nim to samo przejście
+ * automatu, co port po CMD_FAULT, i oddaje energię, którą port trzymał. */
 static void port_died(int port, long long now_ms)
 {
     struct msg cmd = make_msg(CMD_FAULT, 0, port);
@@ -409,6 +484,8 @@ static void port_died(int port, long long now_ms)
     }
 }
 
+/* Wykrywa porty, których proces zakończył się od ostatniego sprawdzenia, i dla każdego wywołuje
+ * port_died. */
 static void check_ports(long long now_ms)
 {
     for (int port = 0; port < PORT_COUNT; port++) {
@@ -418,8 +495,14 @@ static void check_ports(long long now_ms)
     }
 }
 
-/* Sprawdzenie "port wolny" i rezerwacja w jednej sekcji krytycznej: port nie może dostać
- * dwóch statków. */
+/* Próbuje zarezerwować port dla następnego statku z kolejki zgłoszeń. Kolejka nie może być pusta.
+ * Przebieg:
+ * 1. Blokuje mutex i sprawdza, czy port jest wolny.
+ * 2. Jeśli tak, zdejmuje statek z kolejki, wpisuje go do out i zmienia stan portu na
+ *    zarezerwowany.
+ * 3. Zwalnia mutex i zwraca 1 po rezerwacji albo 0, gdy port był zajęty.
+ * Sprawdzenie "port wolny" i rezerwacja w jednej sekcji krytycznej: port nie może dostać dwóch
+ * statków. */
 static int reserve_port(int port, long long now_ms, struct queue_entry *out)
 {
     ipc_lock(ctl_mutex);
@@ -433,6 +516,12 @@ static int reserve_port(int port, long long now_ms, struct queue_entry *out)
     return is_free;
 }
 
+/* Przydziela wolne porty statkom czekającym w kolejce.
+ * Przebieg:
+ * 1. Przechodzi po portach, dopóki w kolejce ktoś czeka, i próbuje zarezerwować każdy z nich.
+ * 2. Wpisuje port do rekordu statku i ustala, do kiedy czekamy na potwierdzenie.
+ * 3. Zmienia stan statku na "przydzielony" i wysyła mu ASSIGNED. Dalszy ciąg jest w on_ack albo w
+ *    check_ack_timeouts. */
 static void assign_ports(long long now_ms)
 {
     for (int port = 0; port < PORT_COUNT && queue.count > 0; port++) {
@@ -449,6 +538,8 @@ static void assign_ports(long long now_ms)
     }
 }
 
+/* Kopiuje rekordy statków i kolejkę zgłoszeń do pamięci dzielonej, skąd czyta je panel. Cała kopia
+ * powstaje pod mutexem, więc panel nie zobaczy stanu zapisanego w połowie. */
 static void publish(void)
 {
     ipc_lock(ctl_mutex);
@@ -459,6 +550,12 @@ static void publish(void)
     ipc_unlock(ctl_mutex);
 }
 
+/* Wykonuje prace okresowe sterownika w każdym cyklu pętli głównej.
+ * Przebieg:
+ * 1. Sprawdza procesy portów, procesy statków i limity czasu potwierdzeń.
+ * 2. Przydziela wolne porty. Dzieje się to po sprawdzeniach, bo one mogą zwolnić miejsce albo
+ *    zwrócić statek do kolejki.
+ * 3. Publikuje wynik w pamięci dzielonej. */
 void control_tick(void)
 {
     long long now = time_now_ms();
@@ -469,7 +566,9 @@ void control_tick(void)
     publish();
 }
 
-/* Statki generatora kończy on sam. Statek uruchomiony ręcznie nie ma innej informacji, że stacji
+/* Żegna statki, które są jeszcze w systemie przy zatrzymaniu stacji: każdemu wysyła DEPART_OK i
+ * zamyka jego kolejkę.
+ * Statki generatora kończy on sam. Statek uruchomiony ręcznie nie ma innej informacji, że stacji
  * już nie będzie, więc dostaje zgodę na odlot i usuwa swoją kolejkę. */
 void control_close(void)
 {

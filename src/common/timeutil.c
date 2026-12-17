@@ -3,6 +3,11 @@
 
 #include "die.h"
 
+/* Liczy chwilę "teraz + timeout_ms".
+ * Przebieg:
+ * 1. Odczytuje bieżący czas.
+ * 2. Dodaje pełne sekundy i resztę w nanosekundach.
+ * 3. Gdy nanosekund uzbiera się cała sekunda, przenosi ją do pola sekund. */
 struct timespec time_deadline(int timeout_ms)
 {
     struct timespec ts;
@@ -18,6 +23,7 @@ struct timespec time_deadline(int timeout_ms)
     return ts;
 }
 
+/* Odczytuje zegar monotoniczny i zamienia sekundy i nanosekundy na milisekundy. */
 long long time_now_ms(void)
 {
     struct timespec ts;
@@ -27,6 +33,7 @@ long long time_now_ms(void)
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000L;
 }
 
+/* Odczytuje zegar systemowy i zamienia sekundy i nanosekundy na milisekundy. */
 long long time_wall_ms(void)
 {
     struct timespec ts;

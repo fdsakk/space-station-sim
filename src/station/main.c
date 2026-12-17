@@ -13,6 +13,17 @@
 #include "control.h"
 #include "supervisor.h"
 
+/* Uruchamia stację, prowadzi jej pętlę główną i sprząta po zatrzymaniu.
+ * Przebieg:
+ * 1. Odczytuje z argumentów adres bramy (bez argumentu bierze domyślny).
+ * 2. Zajmuje blokadę jednej stacji i usuwa obiekty IPC pozostałe po poprzednim uruchomieniu.
+ * 3. Tworzy pamięć dzieloną, semafory oraz kolejki: sterownika, generatora i po jednej na port.
+ * 4. Ustawia obsługę sygnałów, dziennik i moduł sterownika.
+ * 5. Uruchamia procesy potomne: porty, generator i bramę.
+ * 6. W pętli odbiera komunikat (czeka najwyżej LOOP_TICK_MS), obsługuje go, zbiera zakończone
+ *    procesy i wykonuje prace okresowe (control_tick).
+ * 7. Po wyjściu z pętli ustawia flagę stopping dla panelu, zatrzymuje procesy potomne, zamyka i
+ *    usuwa wszystkie obiekty IPC. */
 int main(int argc, char *argv[])
 {
     /* Adres, na którym brama nasłuchuje; 0.0.0.0 przyjmuje pakiety z innych komputerów. */

@@ -18,6 +18,8 @@
 /* Pid-y działających statków; 0 = wolne miejsce. Ich liczba to limit SHIP_MAX. */
 static pid_t ships[SHIP_MAX];
 
+/* Zwraca indeks statku o podanym pid w tablicy ships (dla pid 0: indeks wolnego miejsca) albo -1,
+ * gdy nic nie pasuje. */
 static int find_slot(pid_t pid)
 {
     for (int i = 0; i < SHIP_MAX; i++) {
@@ -28,6 +30,13 @@ static int find_slot(pid_t pid)
     return -1;
 }
 
+/* Uruchamia proces statku podanego typu.
+ * Przebieg:
+ * 1. Szuka wolnego miejsca w tablicy; przy osiągniętym limicie SHIP_MAX rezygnuje z wpisem w
+ *    dzienniku.
+ * 2. Tworzy proces potomny przez signals_fork.
+ * 3. Dziecko przez execl zamienia się w program ship; gdy to się nie uda, kończy się błędem.
+ * 4. Rodzic zapisuje pid statku w tablicy i w dzienniku. */
 static void spawn_ship(enum ship_type type)
 {
     int slot = find_slot(0);
@@ -53,16 +62,20 @@ static void spawn_ship(enum ship_type type)
     log_event("uruchomiono statek %d (%s)", (int)pid, ship_type_name(type));
 }
 
+/* Losuje typ statku; każdy jest tak samo prawdopodobny. */
 static enum ship_type random_type(void)
 {
     return (enum ship_type)(rand() % SHIP_TYPE_COUNT);
 }
 
+/* Losuje chwilę uruchomienia następnego statku: od SPAWN_MIN_MS do SPAWN_MAX_MS po now_ms. */
 static long long next_spawn_time(long long now_ms)
 {
     return now_ms + SPAWN_MIN_MS + rand() % (SPAWN_MAX_MS - SPAWN_MIN_MS + 1);
 }
 
+/* Wykonuje polecenie sterownika: CMD_SPAWN uruchamia jeden statek podanego typu, a CMD_WAVE falę
+ * WAVE_SIZE statków losowych typów. */
 static void handle_command(const struct msg *m)
 {
     switch (m->type) {
@@ -80,6 +93,8 @@ static void handle_command(const struct msg *m)
     }
 }
 
+/* Zgłasza sterownikowi komunikatem EV_SHIP_LOST, że statek zginął. sig to numer sygnału albo 0,
+ * gdy statek zakończył się kodem błędu. */
 static void report_lost(mqd_t ctrl, pid_t pid, int sig)
 {
     struct msg m = {0};
@@ -90,7 +105,12 @@ static void report_lost(mqd_t ctrl, pid_t pid, int sig)
     ipc_mq_send(ctrl, &m);
 }
 
-/* Statek, który odleciał, kończy się kodem 0. Inne zakończenie oznacza utratę statku. */
+/* Zbiera zakończone procesy statków, bez czekania (WNOHANG).
+ * Przebieg:
+ * 1. Dla każdego zakończonego statku zwalnia miejsce w tablicy.
+ * 2. Statek zabity sygnałem albo zakończony błędem zapisuje w dzienniku i zgłasza sterownikowi.
+ * 3. ECHILD (brak statków) nie jest błędem; każdy inny błąd kończy generator.
+ * Statek, który odleciał, kończy się kodem 0. Inne zakończenie oznacza utratę statku. */
 static void reap_ships(mqd_t ctrl)
 {
     int status;
@@ -113,6 +133,8 @@ static void reap_ships(mqd_t ctrl)
     }
 }
 
+/* Zatrzymuje wszystkie statki przy zamykaniu generatora: najpierw wysyła SIGTERM do każdego, potem
+ * czeka na zakończenie każdego. Dzięki temu statki zamykają się równocześnie. */
 static void stop_ships(void)
 {
     for (int i = 0; i < SHIP_MAX; i++) {
@@ -134,6 +156,13 @@ static void stop_ships(void)
     }
 }
 
+/* Uruchamia generator i prowadzi jego pętlę główną.
+ * Przebieg:
+ * 1. Ustawia obsługę sygnałów, dołącza się do obiektów IPC i losuje chwilę pierwszego statku.
+ * 2. W pętli czeka na polecenie najwyżej LOOP_TICK_MS i je wykonuje.
+ * 3. Gdy nadszedł czas, uruchamia losowy statek i losuje chwilę następnego.
+ * 4. W każdym cyklu zbiera zakończone statki.
+ * 5. Po sygnale zatrzymania kończy statki i zamyka to, co otworzył. */
 int main(void)
 {
     signals_setup();

@@ -18,8 +18,9 @@
 
 #define LINE_LEN 128 /* najdłuższy wiersz z klawiatury */
 
-/* Gniazdo "połączone" z bramą: send() wysyła do niej, a recv() przyjmuje tylko od niej.
- * Limit czasu odbioru: UDP nie gwarantuje odpowiedzi, a recv nie może czekać bez końca. */
+/* Tworzy gniazdo UDP operatora i zwraca jego deskryptor. Każdy błąd kończy program.
+ * Gniazdo "połączone" z bramą: send() wysyła do niej, a recv() przyjmuje tylko od niej. Limit
+ * czasu odbioru: UDP nie gwarantuje odpowiedzi, a recv nie może czekać bez końca. */
 static int open_socket(const char *address)
 {
     struct sockaddr_in gateway = {0};
@@ -43,7 +44,8 @@ static int open_socket(const char *address)
     return sock;
 }
 
-/* Wypisuje odpowiedź bramy albo informację, że nie przyszła. ECONNREFUSED oznacza, że nikt nie
+/* Czeka na odpowiedź bramy, najwyżej OPERATOR_REPLY_MS.
+ * Wypisuje odpowiedź bramy albo informację, że nie przyszła. ECONNREFUSED oznacza, że nikt nie
  * nasłuchuje pod adresem bramy (stacja nie działa). */
 static void print_reply(int sock)
 {
@@ -59,7 +61,12 @@ static void print_reply(int sock)
     }
 }
 
-/* last_stamp_ms: znacznik poprzedniej komendy. Brama przyjmuje tylko znaczniki większe od
+/* Wysyła jedną komendę do bramy i pokazuje odpowiedź.
+ * Przebieg:
+ * 1. Ustala znacznik czasu: bieżący czas, ale zawsze większy od poprzedniego znacznika.
+ * 2. Składa podpisany pakiet; gdy się nie mieści, wypisuje komunikat i rezygnuje.
+ * 3. Wysyła pakiet i czeka na odpowiedź (print_reply).
+ * last_stamp_ms: znacznik poprzedniej komendy. Brama przyjmuje tylko znaczniki większe od
  * ostatniego, a komendy z potoku (echo ... | operator) mogą wyjść w tej samej milisekundzie. */
 static void run_command(int sock, const struct hmac_key *key, long long *last_stamp_ms,
                         const char *line)
@@ -81,6 +88,12 @@ static void run_command(int sock, const struct hmac_key *key, long long *last_st
     print_reply(sock);
 }
 
+/* Uruchamia program operatora.
+ * Przebieg:
+ * 1. Odczytuje adres stacji (bez argumentu bierze domyślny), wczytuje klucz i otwiera gniazdo.
+ * 2. Czyta wiersze z klawiatury aż do końca wejścia (Ctrl+D), usuwa znak końca wiersza i wysyła
+ *    każdy niepusty jako komendę.
+ * 3. Zamyka gniazdo. */
 int main(int argc, char *argv[])
 {
     if (argc > 2) {

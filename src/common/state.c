@@ -1,6 +1,7 @@
 /* Nazwy stanów z pamięci dzielonej, wspólne dla sterownika (dziennik) i panelu (ekran). */
 #include "state.h"
 
+/* Zwraca nazwę stanu statku do dziennika i panelu. */
 const char *ship_state_name(enum ship_state state)
 {
     switch (state) {

@@ -9,7 +9,8 @@
 
 #define WORD_LEN 16 /* najdłuższe słowo komendy to "transportowiec" (14 znaków) */
 
-/* Numer portu dla ludzi (1..PORT_COUNT) -> indeks; -1, gdy napis nie jest takim numerem. */
+/* Odczytuje numer portu z argumentu komendy.
+ * Numer portu dla ludzi (1..PORT_COUNT) -> indeks; -1, gdy napis nie jest takim numerem. */
 static int parse_port(const char *text)
 {
     char *end;
@@ -20,6 +21,8 @@ static int parse_port(const char *text)
     return (int)number - 1;
 }
 
+/* Rozpoznaje komendy bez argumentu: "fala" i "shutdown". Wpisuje typ do out i zwraca 1, a dla
+ * nieznanego słowa zwraca 0. */
 static int parse_one_word(const char *word, struct msg *out)
 {
     if (strcmp(word, "fala") == 0) {
@@ -33,6 +36,9 @@ static int parse_one_word(const char *word, struct msg *out)
     return 0;
 }
 
+/* Rozpoznaje komendy z argumentem: "awaria <port>", "napraw <port>" i "statek <typ>". Argument
+ * sprawdza razem ze słowem, więc np. "awaria 9" nie pasuje do żadnej komendy. Zwraca 1 po
+ * rozpoznaniu, a 0 w przeciwnym razie. */
 static int parse_two_words(const char *word, const char *arg, struct msg *out)
 {
     int port = parse_port(arg);
@@ -55,6 +61,12 @@ static int parse_two_words(const char *word, const char *arg, struct msg *out)
     return 0;
 }
 
+/* Zamienia wiersz komendy na komunikat dla sterownika. Zwraca 1, gdy komenda jest poprawna, a 0,
+ * gdy nie.
+ * Przebieg:
+ * 1. Zeruje komunikat wynikowy.
+ * 2. Dzieli wiersz na słowa i liczy je.
+ * 3. Jedno słowo albo dwa przekazuje do właściwej funkcji; pusty wiersz i nadmiar słów odrzuca. */
 int commands_parse(const char *line, struct msg *out)
 {
     memset(out, 0, sizeof *out);
